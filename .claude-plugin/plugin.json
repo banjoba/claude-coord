@@ -1,0 +1,11 @@
+{
+  "name": "claude-coord",
+  "version": "0.1.0",
+  "description": "Coordinate two Claude Code sessions working in one git repo — messaging, presence, file locks, shared task board.",
+  "author": {
+    "name": "claude-coord"
+  },
+  "homepage": "https://github.com/your-org/claude-coord",
+  "license": "MIT",
+  "keywords": ["coordination", "multi-agent", "collaboration", "git"]
+}

@@ -1,0 +1,578 @@
+#!/usr/bin/env bash
+# coord — coordinate two Claude Code sessions in one git repo.
+# Requires: bash 4+, git, jq, openssl (for hashing).
+
+set -uo pipefail
+
+VERSION="0.1.0"
+
+# ─── paths ──────────────────────────────────────────────────────────────────
+project_dir() {
+  if [[ -n "${CLAUDE_PROJECT_DIR:-}" ]]; then
+    echo "$CLAUDE_PROJECT_DIR"
+  else
+    git rev-parse --show-toplevel 2>/dev/null || pwd
+  fi
+}
+
+PROJECT="$(project_dir)"
+LOCAL_DIR="$PROJECT/.coord-local"
+WORKTREE="$PROJECT/.coord-worktree"
+COORD_DIR="$WORKTREE/.coord"
+COORD_BRANCH="coord"
+
+# ─── utility ────────────────────────────────────────────────────────────────
+log_err()  { printf '[coord] %s\n' "$*" >&2; }
+log_info() { printf '[coord] %s\n' "$*" >&2; }
+
+now_iso() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
+now_epoch() { date -u +"%s"; }
+
+require_cmd() {
+  command -v "$1" >/dev/null 2>&1 || { log_err "required command missing: $1"; exit 1; }
+}
+
+ensure_deps() {
+  require_cmd git
+  require_cmd jq
+}
+
+me() {
+  [[ -f "$LOCAL_DIR/me" ]] || { log_err "not initialized — run: coord init <agent-id>"; exit 1; }
+  cat "$LOCAL_DIR/me"
+}
+
+peer_list() {
+  [[ -d "$COORD_DIR/presence" ]] || return 0
+  local me_id; me_id="$(me)"
+  for f in "$COORD_DIR/presence"/*.json; do
+    [[ -e "$f" ]] || continue
+    local id; id="$(basename "$f" .json)"
+    [[ "$id" == "$me_id" ]] && continue
+    echo "$id"
+  done
+}
+
+encode_path() {
+  # path → safe filename for lock storage
+  printf '%s' "$1" | openssl dgst -sha1 -binary 2>/dev/null | xxd -p -c 40 | tr -d '\n'
+}
+
+# ─── git plumbing for coord branch ──────────────────────────────────────────
+coord_git() {
+  git -C "$WORKTREE" "$@"
+}
+
+ensure_worktree() {
+  [[ -d "$WORKTREE/.coord" ]] && return 0
+  log_err "coord worktree missing — run: coord init <agent-id>"
+  exit 1
+}
+
+has_remote() {
+  coord_git remote get-url origin >/dev/null 2>&1
+}
+
+sync_pull() {
+  # fast pull on coord branch — silent on success
+  [[ -d "$WORKTREE/.git" ]] || [[ -f "$WORKTREE/.git" ]] || return 1
+  has_remote || return 0
+  coord_git fetch --quiet origin "$COORD_BRANCH" 2>/dev/null || return 0
+  coord_git pull --quiet --rebase --autostash origin "$COORD_BRANCH" 2>/dev/null || {
+    # rebase failed — try merge with union strategy for jsonl
+    coord_git rebase --abort 2>/dev/null || true
+    coord_git merge --no-edit --quiet origin/"$COORD_BRANCH" 2>/dev/null || {
+      log_err "sync conflict — manual resolution may be needed in $WORKTREE"
+      return 1
+    }
+  }
+}
+
+sync_push() {
+  local msg="${1:-coord update}"
+  coord_git add -A .coord >/dev/null 2>&1 || true
+  if coord_git diff --cached --quiet; then
+    return 0
+  fi
+  coord_git commit --quiet -m "$msg" >/dev/null 2>&1 || return 1
+  has_remote || return 0
+  # retry push up to 3 times with rebase on conflict
+  local attempt=0
+  while (( attempt < 3 )); do
+    if coord_git push --quiet origin "$COORD_BRANCH" 2>/dev/null; then
+      return 0
+    fi
+    coord_git fetch --quiet origin "$COORD_BRANCH" 2>/dev/null || true
+    coord_git pull --quiet --rebase --autostash origin "$COORD_BRANCH" 2>/dev/null || {
+      coord_git rebase --abort 2>/dev/null || true
+      coord_git merge --no-edit --quiet origin/"$COORD_BRANCH" 2>/dev/null || true
+    }
+    ((attempt++))
+  done
+  log_err "failed to push coord state after 3 attempts"
+  return 1
+}
+
+# ─── log primitives ─────────────────────────────────────────────────────────
+log_append() {
+  # args: type, [k1 v1 k2 v2 ...]
+  ensure_worktree
+  local type="$1"; shift
+  local me_id; me_id="$(me)"
+  local json
+  json=$(jq -cn --arg ts "$(now_iso)" --arg from "$me_id" --arg type "$type" \
+    '{ts:$ts, from:$from, type:$type}')
+  while (( $# >= 2 )); do
+    json=$(jq -c --arg k "$1" --arg v "$2" '. + {($k): $v}' <<<"$json")
+    shift 2
+  done
+  printf '%s\n' "$json" >> "$COORD_DIR/log.jsonl"
+}
+
+# ─── presence ───────────────────────────────────────────────────────────────
+presence_update() {
+  ensure_worktree
+  local me_id; me_id="$(me)"
+  local status="${1:-active}"
+  local detail="${2:-}"
+  mkdir -p "$COORD_DIR/presence"
+  jq -cn --arg agent "$me_id" --arg status "$status" --arg detail "$detail" \
+         --arg ts "$(now_iso)" --arg epoch "$(now_epoch)" \
+    '{agent:$agent, status:$status, detail:$detail, updated:$ts, epoch:($epoch|tonumber)}' \
+    > "$COORD_DIR/presence/$me_id.json"
+}
+
+# ─── locks ──────────────────────────────────────────────────────────────────
+lock_path() {
+  echo "$COORD_DIR/locks/$(encode_path "$1").lock"
+}
+
+lock_check() {
+  # returns 0 if free or held by me, prints holder on stderr if held by other
+  local path="$1"
+  local lf; lf="$(lock_path "$path")"
+  [[ -f "$lf" ]] || return 0
+  local holder; holder=$(jq -r '.agent' "$lf" 2>/dev/null || echo "")
+  local me_id; me_id="$(me)"
+  if [[ "$holder" == "$me_id" || -z "$holder" ]]; then
+    return 0
+  fi
+  # check staleness — lock older than 30 min with stale presence = expired
+  local lock_epoch; lock_epoch=$(jq -r '.epoch // 0' "$lf" 2>/dev/null || echo 0)
+  local presence_file="$COORD_DIR/presence/$holder.json"
+  local presence_epoch=0
+  [[ -f "$presence_file" ]] && presence_epoch=$(jq -r '.epoch // 0' "$presence_file" 2>/dev/null || echo 0)
+  local now; now=$(now_epoch)
+  if (( now - presence_epoch > 1800 )) && (( now - lock_epoch > 1800 )); then
+    log_info "stale lock by $holder on $path — auto-releasing"
+    rm -f "$lf"
+    return 0
+  fi
+  printf '%s' "$holder" >&2
+  return 1
+}
+
+lock_acquire() {
+  local path="$1"
+  local lf; lf="$(lock_path "$path")"
+  mkdir -p "$(dirname "$lf")"
+  local holder=""
+  holder=$(lock_check "$path" 2>&1 1>/dev/null) || true
+  if [[ -n "$holder" ]]; then
+    log_err "cannot claim $path — held by $holder"
+    return 1
+  fi
+  local me_id; me_id="$(me)"
+  jq -cn --arg agent "$me_id" --arg path "$path" \
+         --arg ts "$(now_iso)" --arg epoch "$(now_epoch)" \
+    '{agent:$agent, path:$path, acquired:$ts, epoch:($epoch|tonumber)}' > "$lf"
+  log_append claim path "$path"
+}
+
+lock_release() {
+  local path="$1"
+  local lf; lf="$(lock_path "$path")"
+  [[ -f "$lf" ]] || { log_info "no lock on $path"; return 0; }
+  local holder; holder=$(jq -r '.agent' "$lf" 2>/dev/null || echo "")
+  local me_id; me_id="$(me)"
+  if [[ "$holder" != "$me_id" ]]; then
+    log_err "lock on $path held by $holder, not $me_id"
+    return 1
+  fi
+  rm -f "$lf"
+  log_append release path "$path"
+}
+
+# ─── cursor (per-agent read position in log.jsonl) ──────────────────────────
+cursor_read()  { [[ -f "$LOCAL_DIR/cursor" ]] && cat "$LOCAL_DIR/cursor" || echo 0; }
+cursor_write() { printf '%s' "$1" > "$LOCAL_DIR/cursor"; }
+
+# ─── commands ───────────────────────────────────────────────────────────────
+cmd_init() {
+  local agent_id="${1:-}"
+  [[ -n "$agent_id" ]] || { log_err "usage: coord init <agent-id>"; exit 1; }
+  ensure_deps
+  cd "$PROJECT" || exit 1
+
+  if ! git rev-parse --show-toplevel >/dev/null 2>&1; then
+    log_err "$PROJECT is not a git repository"
+    exit 1
+  fi
+
+  mkdir -p "$LOCAL_DIR"
+  printf '%s' "$agent_id" > "$LOCAL_DIR/me"
+
+  # add ignore entries
+  local ignore="$PROJECT/.gitignore"
+  touch "$ignore"
+  grep -qxF '.coord-worktree/' "$ignore" || echo '.coord-worktree/' >> "$ignore"
+  grep -qxF '.coord-local/'    "$ignore" || echo '.coord-local/'    >> "$ignore"
+
+  # set up coord branch + worktree
+  if [[ ! -d "$WORKTREE/.coord" ]]; then
+    # does branch exist locally or remotely?
+    if git -C "$PROJECT" rev-parse --verify "$COORD_BRANCH" >/dev/null 2>&1; then
+      git -C "$PROJECT" worktree add "$WORKTREE" "$COORD_BRANCH" >/dev/null
+    elif git -C "$PROJECT" ls-remote --exit-code --heads origin "$COORD_BRANCH" >/dev/null 2>&1; then
+      git -C "$PROJECT" fetch origin "$COORD_BRANCH:$COORD_BRANCH" >/dev/null
+      git -C "$PROJECT" worktree add "$WORKTREE" "$COORD_BRANCH" >/dev/null
+    else
+      # create orphan branch
+      git -C "$PROJECT" worktree add --detach "$WORKTREE" >/dev/null
+      git -C "$WORKTREE" checkout --orphan "$COORD_BRANCH" >/dev/null 2>&1
+      git -C "$WORKTREE" rm -rf . >/dev/null 2>&1 || true
+      mkdir -p "$COORD_DIR/presence" "$COORD_DIR/locks" "$COORD_DIR/inbox"
+      : > "$COORD_DIR/log.jsonl"
+      : > "$COORD_DIR/tasks.jsonl"
+      cat > "$COORD_DIR/README.md" <<'EOF'
+# .coord — coordination state for claude-coord
+
+Files in this branch are managed by the `coord` CLI. Do not edit by hand.
+
+- `log.jsonl` — append-only event log (messages, claims, edits, tasks)
+- `presence/<agent>.json` — current status for each agent
+- `locks/<hash>.lock` — active file locks
+- `tasks.jsonl` — shared kanban (append-only)
+EOF
+      cat > "$WORKTREE/.gitattributes" <<'EOF'
+*.jsonl merge=union
+EOF
+      git -C "$WORKTREE" add -A >/dev/null
+      git -C "$WORKTREE" commit --quiet -m "init coord branch" >/dev/null
+      # try to push if remote exists
+      if git -C "$PROJECT" remote get-url origin >/dev/null 2>&1; then
+        git -C "$WORKTREE" push --quiet -u origin "$COORD_BRANCH" 2>/dev/null || \
+          log_info "couldn't push coord branch yet — push manually when ready"
+      fi
+    fi
+  fi
+
+  mkdir -p "$COORD_DIR/presence" "$COORD_DIR/locks" "$COORD_DIR/inbox"
+  presence_update "online" "session started"
+  log_append join
+  sync_push "agent $agent_id joined" || true
+  log_info "initialized as agent '$agent_id'"
+}
+
+cmd_whoami() {
+  echo "$(me)"
+}
+
+cmd_say() {
+  ensure_worktree
+  local msg="$*"
+  [[ -n "$msg" ]] || { log_err "usage: coord say <message>"; exit 1; }
+  log_append say text "$msg"
+  sync_push "msg from $(me)"
+  log_info "sent"
+}
+
+cmd_inbox() {
+  ensure_worktree
+  sync_pull || true
+  local cursor; cursor=$(cursor_read)
+  local me_id; me_id="$(me)"
+  local total; total=$(wc -l < "$COORD_DIR/log.jsonl" | tr -d ' ')
+  if (( cursor >= total )); then
+    log_info "no new messages"
+    cursor_write "$total"
+    return 0
+  fi
+  tail -n +"$((cursor+1))" "$COORD_DIR/log.jsonl" | \
+    jq -r --arg me "$me_id" 'select(.from != $me) |
+      "[\(.ts)] \(.from) \(.type)\(if .text then ": \(.text)" else "" end)\(if .path then " — \(.path)" else "" end)"'
+  cursor_write "$total"
+}
+
+cmd_peek() {
+  # like inbox but doesn't advance cursor — used by hook
+  ensure_worktree
+  local cursor; cursor=$(cursor_read)
+  local me_id; me_id="$(me)"
+  local total; total=$(wc -l < "$COORD_DIR/log.jsonl" 2>/dev/null | tr -d ' ' || echo 0)
+  (( cursor >= total )) && return 0
+  tail -n +"$((cursor+1))" "$COORD_DIR/log.jsonl" 2>/dev/null | \
+    jq -r --arg me "$me_id" 'select(.from != $me) |
+      "[\(.from) \(.type)\(if .text then "] \(.text)" else "]" end)\(if .path then " — \(.path)" else "" end)"'
+}
+
+cmd_claim() {
+  ensure_worktree
+  local path="${1:-}"
+  [[ -n "$path" ]] || { log_err "usage: coord claim <path>"; exit 1; }
+  sync_pull || true
+  lock_acquire "$path" || exit 1
+  sync_push "claim $path"
+  log_info "claimed $path"
+}
+
+cmd_release() {
+  ensure_worktree
+  local path="${1:-}"
+  [[ -n "$path" ]] || { log_err "usage: coord release <path>"; exit 1; }
+  lock_release "$path" || exit 1
+  sync_push "release $path"
+  log_info "released $path"
+}
+
+cmd_locks() {
+  ensure_worktree
+  sync_pull || true
+  shopt -s nullglob
+  local found=0
+  for lf in "$COORD_DIR/locks"/*.lock; do
+    found=1
+    jq -r '"\(.agent) → \(.path)  (since \(.acquired))"' "$lf"
+  done
+  (( found == 0 )) && log_info "no active locks"
+}
+
+cmd_status() {
+  ensure_worktree
+  sync_pull || true
+  echo "=== presence ==="
+  shopt -s nullglob
+  for f in "$COORD_DIR/presence"/*.json; do
+    jq -r '"  \(.agent): \(.status)\(if .detail != "" then " — \(.detail)" else "" end)  (\(.updated))"' "$f"
+  done
+  echo
+  echo "=== locks ==="
+  local found=0
+  for lf in "$COORD_DIR/locks"/*.lock; do
+    found=1
+    jq -r '"  \(.agent) → \(.path)"' "$lf"
+  done
+  (( found == 0 )) && echo "  (none)"
+  echo
+  echo "=== tasks ==="
+  cmd_task list
+  echo
+  echo "=== recent log ==="
+  tail -n 10 "$COORD_DIR/log.jsonl" 2>/dev/null | jq -r '"  [\(.ts)] \(.from) \(.type)\(if .text then ": \(.text)" else "" end)\(if .path then " — \(.path)" else "" end)"'
+}
+
+# ─── tasks ──────────────────────────────────────────────────────────────────
+task_state() {
+  # collapses tasks.jsonl into current state — prints task lines
+  [[ -f "$COORD_DIR/tasks.jsonl" ]] || return 0
+  jq -s '
+    reduce .[] as $e ({};
+      .[$e.id] = (.[$e.id] // {id:$e.id, title:"", status:"todo", owner:null}) +
+        ($e | with_entries(select(.value != null)))
+    ) | to_entries | map(.value)
+  ' "$COORD_DIR/tasks.jsonl"
+}
+
+cmd_task() {
+  ensure_worktree
+  local sub="${1:-list}"; shift || true
+  case "$sub" in
+    add)
+      local title="$*"
+      [[ -n "$title" ]] || { log_err "usage: coord task add <title>"; exit 1; }
+      sync_pull || true
+      local id; id="t$(date +%s)$RANDOM"
+      jq -cn --arg id "$id" --arg title "$title" --arg ts "$(now_iso)" --arg me "$(me)" \
+        '{id:$id, title:$title, status:"todo", owner:null, created:$ts, by:$me}' >> "$COORD_DIR/tasks.jsonl"
+      log_append task_add id "$id" text "$title"
+      sync_push "task add: $title"
+      echo "$id"
+      ;;
+    claim)
+      local id="${1:-}"
+      [[ -n "$id" ]] || { log_err "usage: coord task claim <id>"; exit 1; }
+      sync_pull || true
+      jq -cn --arg id "$id" --arg owner "$(me)" --arg ts "$(now_iso)" \
+        '{id:$id, owner:$owner, status:"doing", claimed:$ts}' >> "$COORD_DIR/tasks.jsonl"
+      log_append task_claim id "$id"
+      sync_push "task claim: $id"
+      log_info "claimed $id"
+      ;;
+    done)
+      local id="${1:-}"
+      [[ -n "$id" ]] || { log_err "usage: coord task done <id>"; exit 1; }
+      jq -cn --arg id "$id" --arg ts "$(now_iso)" \
+        '{id:$id, status:"done", completed:$ts}' >> "$COORD_DIR/tasks.jsonl"
+      log_append task_done id "$id"
+      sync_push "task done: $id"
+      log_info "marked $id done"
+      ;;
+    list)
+      task_state | jq -r '.[] | "  [\(.status)] \(.id)\(if .owner then " (\(.owner))" else "" end) — \(.title)"' 2>/dev/null || echo "  (none)"
+      ;;
+    *)
+      log_err "unknown task subcommand: $sub"
+      exit 1
+      ;;
+  esac
+}
+
+cmd_sync() {
+  ensure_worktree
+  sync_pull && sync_push "manual sync" && log_info "synced"
+}
+
+# ─── hooks ──────────────────────────────────────────────────────────────────
+hook_session_start() {
+  [[ -f "$LOCAL_DIR/me" ]] || exit 0   # not initialized — no-op
+  ensure_deps
+  sync_pull || true
+  presence_update "online" "session resumed"
+  log_append session_start
+  sync_push "session-start $(me)" >/dev/null 2>&1 || true
+  cat <<EOF
+{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"claude-coord active as agent '$(me)'. Peers: $(peer_list | paste -sd, -). Use /coord-status for full state, /coord-say to message peer."}}
+EOF
+}
+
+hook_user_prompt() {
+  [[ -f "$LOCAL_DIR/me" ]] || exit 0
+  sync_pull || true
+  local new_msgs; new_msgs=$(cmd_peek)
+  if [[ -n "$new_msgs" ]]; then
+    local ctx="📨 New activity from peers since last turn:"$'\n'"$new_msgs"
+    # advance cursor
+    local total; total=$(wc -l < "$COORD_DIR/log.jsonl" 2>/dev/null | tr -d ' ' || echo 0)
+    cursor_write "$total"
+    # inject as additionalContext
+    jq -cn --arg ctx "$ctx" \
+      '{hookSpecificOutput:{hookEventName:"UserPromptSubmit", additionalContext:$ctx}}'
+  fi
+  presence_update "thinking" "prompt received"
+}
+
+hook_pre_tool() {
+  [[ -f "$LOCAL_DIR/me" ]] || exit 0
+  local input; input="$(cat)"
+  local tool_name; tool_name=$(jq -r '.tool_name // ""' <<<"$input")
+  local file_path; file_path=$(jq -r '.tool_input.file_path // .tool_input.notebook_path // ""' <<<"$input")
+  [[ -z "$file_path" ]] && exit 0
+  # make path relative to project root
+  case "$file_path" in
+    "$PROJECT"/*) file_path="${file_path#$PROJECT/}" ;;
+  esac
+  sync_pull || true
+  local holder=""
+  holder=$(lock_check "$file_path" 2>&1 1>/dev/null) || true
+  if [[ -n "$holder" ]]; then
+    # block
+    jq -cn --arg reason "🔒 File '$file_path' is locked by peer '$holder'. Use /coord-say to coordinate, or wait for /coord-release. Override with: coord force-release '$file_path' (only if confirmed stale)." \
+      '{hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:"deny", permissionDecisionReason:$reason}}'
+    exit 0
+  fi
+  # auto-claim on first edit
+  local lf; lf="$(lock_path "$file_path")"
+  if [[ ! -f "$lf" ]]; then
+    lock_acquire "$file_path" 2>/dev/null && sync_push "auto-claim $file_path" >/dev/null 2>&1 &
+  fi
+  presence_update "working" "$tool_name on $file_path"
+}
+
+hook_post_tool() {
+  [[ -f "$LOCAL_DIR/me" ]] || exit 0
+  local input; input="$(cat)"
+  local tool_name; tool_name=$(jq -r '.tool_name // ""' <<<"$input")
+  local file_path; file_path=$(jq -r '.tool_input.file_path // .tool_input.notebook_path // ""' <<<"$input")
+  [[ -z "$file_path" ]] && exit 0
+  case "$file_path" in
+    "$PROJECT"/*) file_path="${file_path#$PROJECT/}" ;;
+  esac
+  log_append edit path "$file_path" tool "$tool_name"
+  sync_push "edit by $(me)" >/dev/null 2>&1 &
+}
+
+hook_stop() {
+  [[ -f "$LOCAL_DIR/me" ]] || exit 0
+  presence_update "idle" "waiting"
+  sync_push "stop $(me)" >/dev/null 2>&1 || true
+}
+
+cmd_force_release() {
+  ensure_worktree
+  local path="${1:-}"
+  [[ -n "$path" ]] || { log_err "usage: coord force-release <path>"; exit 1; }
+  local lf; lf="$(lock_path "$path")"
+  [[ -f "$lf" ]] || { log_info "no lock"; return 0; }
+  rm -f "$lf"
+  log_append force_release path "$path"
+  sync_push "force-release $path"
+  log_info "force-released $path"
+}
+
+# ─── dispatcher ─────────────────────────────────────────────────────────────
+main() {
+  local cmd="${1:-help}"; shift || true
+  case "$cmd" in
+    init)           cmd_init "$@" ;;
+    whoami)         cmd_whoami ;;
+    say)            cmd_say "$@" ;;
+    inbox)          cmd_inbox ;;
+    claim)          cmd_claim "$@" ;;
+    release)        cmd_release "$@" ;;
+    force-release)  cmd_force_release "$@" ;;
+    locks)          cmd_locks ;;
+    status)         cmd_status ;;
+    task)           cmd_task "$@" ;;
+    sync)           cmd_sync ;;
+    version)        echo "$VERSION" ;;
+    hook)
+      local event="${1:-}"; shift || true
+      case "$event" in
+        session-start) hook_session_start ;;
+        user-prompt)   hook_user_prompt ;;
+        pre-tool)      hook_pre_tool ;;
+        post-tool)     hook_post_tool ;;
+        stop)          hook_stop ;;
+        *)             exit 0 ;;
+      esac
+      ;;
+    help|--help|-h|"")
+      cat <<EOF
+coord $VERSION — coordinate two Claude Code sessions in one git repo
+
+Usage:
+  coord init <agent-id>          set up worktree, identity, gitignore
+  coord whoami                   print local agent id
+  coord say <message>            send message to peer
+  coord inbox                    read new messages from peers
+  coord claim <path>             lock a file
+  coord release <path>           release a lock
+  coord force-release <path>     forcibly release someone else's lock
+  coord locks                    list active locks
+  coord status                   show presence + locks + tasks + recent log
+  coord task add <title>         add task
+  coord task claim <id>          claim task
+  coord task done <id>           mark task done
+  coord task list                list tasks
+  coord sync                     manual git sync
+  coord hook <event>             internal — invoked by Claude Code hooks
+EOF
+      ;;
+    *)
+      log_err "unknown command: $cmd"
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
