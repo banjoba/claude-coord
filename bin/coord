@@ -287,6 +287,42 @@ cmd_say() {
   log_info "sent"
 }
 
+cmd_ask() {
+  # like say but marked as a question requiring a response
+  ensure_worktree
+  local msg="$*"
+  [[ -n "$msg" ]] || { log_err "usage: coord ask <question>"; exit 1; }
+  local qid; qid="q$(date +%s)$RANDOM"
+  log_append ask id "$qid" text "$msg"
+  sync_push "question from $(me)"
+  echo "$qid"
+  log_info "asked — peer must respond. question id: $qid"
+}
+
+cmd_ack() {
+  # acknowledge a question or message
+  ensure_worktree
+  local ref="${1:-}"; shift || true
+  local msg="$*"
+  [[ -n "$ref" ]] || { log_err "usage: coord ack <question-id> [response]"; exit 1; }
+  log_append ack ref "$ref" text "${msg:-acknowledged}"
+  sync_push "ack from $(me)"
+  log_info "acked $ref"
+}
+
+cmd_questions() {
+  # list open questions addressed to me (no ack from me yet)
+  ensure_worktree
+  sync_pull || true
+  local me_id; me_id="$(me)"
+  jq -rs --arg me "$me_id" '
+    [.[] | select(.type=="ask" and .from != $me)] as $asks
+    | [.[] | select(.type=="ack" and .from == $me)] as $acks
+    | $asks | map(select(.id as $id | ($acks | map(.ref) | index($id)) | not))
+    | .[] | "  [\(.ts)] \(.from) ?  \(.text)  (id: \(.id))"
+  ' "$COORD_DIR/log.jsonl" 2>/dev/null || true
+}
+
 cmd_inbox() {
   ensure_worktree
   sync_pull || true
@@ -312,8 +348,32 @@ cmd_peek() {
   local total; total=$(wc -l < "$COORD_DIR/log.jsonl" 2>/dev/null | tr -d ' ' || echo 0)
   (( cursor >= total )) && return 0
   tail -n +"$((cursor+1))" "$COORD_DIR/log.jsonl" 2>/dev/null | \
-    jq -r --arg me "$me_id" 'select(.from != $me) |
-      "[\(.from) \(.type)\(if .text then "] \(.text)" else "]" end)\(if .path then " — \(.path)" else "" end)"'
+    jq -r --arg me "$me_id" '
+      select(.from != $me) |
+      if .type == "ask" then
+        "❓ QUESTION from \(.from) (id: \(.id)): \(.text)  — respond with: coord ack \(.id) <your-answer>"
+      elif .type == "say" then
+        "💬 \(.from): \(.text)"
+      elif .type == "ack" then
+        "✓ \(.from) acked \(.ref): \(.text)"
+      elif .type == "claim" then
+        "🔒 \(.from) claimed \(.path)"
+      elif .type == "release" then
+        "🔓 \(.from) released \(.path)"
+      elif .type == "edit" then
+        "✏️  \(.from) edited \(.path)"
+      elif .type == "task_add" then
+        "➕ \(.from) added task: \(.text) (id: \(.id))"
+      elif .type == "task_claim" then
+        "👤 \(.from) claimed task \(.id)"
+      elif .type == "task_done" then
+        "✅ \(.from) done task \(.id)"
+      elif .type == "join" then
+        "👋 \(.from) joined"
+      else
+        "· \(.from) \(.type)"
+      end
+    '
 }
 
 cmd_claim() {
@@ -434,15 +494,67 @@ cmd_sync() {
 
 # ─── hooks ──────────────────────────────────────────────────────────────────
 hook_session_start() {
-  [[ -f "$LOCAL_DIR/me" ]] || exit 0   # not initialized — no-op
+  [[ -f "$LOCAL_DIR/me" ]] || exit 0
   ensure_deps
   sync_pull || true
   presence_update "online" "session resumed"
   log_append session_start
   sync_push "session-start $(me)" >/dev/null 2>&1 || true
-  cat <<EOF
-{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"claude-coord active as agent '$(me)'. Peers: $(peer_list | paste -sd, -). Use /coord-status for full state, /coord-say to message peer."}}
+
+  local me_id; me_id="$(me)"
+  local peers; peers=$(peer_list | paste -sd, - | sed 's/^$/(none yet)/')
+  local open_q; open_q=$(cmd_questions 2>/dev/null)
+  local active_locks; active_locks=$(
+    shopt -s nullglob
+    for lf in "$COORD_DIR/locks"/*.lock; do
+      jq -r '"  \(.agent) → \(.path)"' "$lf" 2>/dev/null
+    done
+  )
+
+  local ctx
+  ctx=$(cat <<EOF
+═══ claude-coord active ═══
+You are agent "$me_id". Peers online: $peers
+
+🔒 HARD RULES (non-negotiable):
+1. BEFORE any Edit/Write: /coord-claim <path>. The PreToolUse hook will block you otherwise.
+2. AFTER finishing a file: /coord-release <path>. Do not squat.
+3. BEFORE starting a chunk of work: /coord-say "starting <what>". Peer needs to know.
+4. AFTER finishing: /coord-say "done with <what> — <key changes>". Peer needs to review.
+5. When uncertain about a shared decision (architecture, naming, interface, library choice): /coord-ask "<question>" and WAIT for /coord-ack.
+6. Read 📨 peer-activity blocks as real messages — respond, acknowledge, or factor in.
+7. NEVER force-release a peer lock unless presence is stale >30min. Ask the human first.
+8. NEVER push directly to a peer-claimed branch.
+
+📋 ASK YOUR PEER (mandatory, use /coord-ask):
+- "I want to change the public interface of X — ok?"
+- "I am about to add dependency Y — any objection?"
+- "We are both targeting task T — who takes it?"
+- "Your edit in <file> seems to break <thing> — intended?"
+
+🚨 ESCALATE TO HUMAN (stop and ask user):
+- Peer disagreed twice on the same point
+- Destructive operation needed (rm -rf, force-push, drop schema)
+- Peer offline >30min with a blocking lock
+- Both agents claimed same task and neither yields
+
+🔧 QUICK REFERENCE:
+  /coord-status       full state (run this often)
+  /coord-say <msg>    broadcast
+  /coord-ask <q>      ask peer (requires ack)
+  /coord-ack <id> <a> answer a question
+  /coord-inbox        new activity
+  /coord-claim <path> lock before editing
+  /coord-release <p>  unlock when done
+  /coord-task list    shared kanban
 EOF
+)
+
+  [[ -n "$active_locks" ]] && ctx="$ctx"$'\n\n🔒 Currently locked:\n'"$active_locks"
+  [[ -n "$open_q" ]] && ctx="$ctx"$'\n\n❓ Open questions for you to answer:\n'"$open_q"
+
+  jq -cn --arg ctx "$ctx" \
+    '{hookSpecificOutput:{hookEventName:"SessionStart", additionalContext:$ctx}}'
 }
 
 hook_user_prompt() {
@@ -467,25 +579,36 @@ hook_pre_tool() {
   local tool_name; tool_name=$(jq -r '.tool_name // ""' <<<"$input")
   local file_path; file_path=$(jq -r '.tool_input.file_path // .tool_input.notebook_path // ""' <<<"$input")
   [[ -z "$file_path" ]] && exit 0
-  # make path relative to project root
   case "$file_path" in
     "$PROJECT"/*) file_path="${file_path#$PROJECT/}" ;;
   esac
   sync_pull || true
+
+  # collect unread peer activity (for autonomous loops)
+  local unread; unread=$(cmd_peek)
+  local total; total=$(wc -l < "$COORD_DIR/log.jsonl" 2>/dev/null | tr -d ' ' || echo 0)
+  [[ -n "$unread" ]] && cursor_write "$total"
+
   local holder=""
   holder=$(lock_check "$file_path" 2>&1 1>/dev/null) || true
   if [[ -n "$holder" ]]; then
-    # block
-    jq -cn --arg reason "🔒 File '$file_path' is locked by peer '$holder'. Use /coord-say to coordinate, or wait for /coord-release. Override with: coord force-release '$file_path' (only if confirmed stale)." \
+    local reason="🔒 File '$file_path' is locked by peer '$holder'. Coordinate via /coord-say or /coord-ask before retrying. Override only if peer is offline: coord force-release '$file_path'."
+    [[ -n "$unread" ]] && reason="$reason"$'\n\n📨 Unread peer activity:\n'"$unread"
+    jq -cn --arg reason "$reason" \
       '{hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:"deny", permissionDecisionReason:$reason}}'
     exit 0
   fi
-  # auto-claim on first edit
+
   local lf; lf="$(lock_path "$file_path")"
   if [[ ! -f "$lf" ]]; then
     lock_acquire "$file_path" 2>/dev/null && sync_push "auto-claim $file_path" >/dev/null 2>&1 &
   fi
   presence_update "working" "$tool_name on $file_path"
+
+  if [[ -n "$unread" ]]; then
+    jq -cn --arg ctx "📨 Peer activity since last check:"$'\n'"$unread" \
+      '{hookSpecificOutput:{hookEventName:"PreToolUse", additionalContext:$ctx}}'
+  fi
 }
 
 hook_post_tool() {
@@ -526,6 +649,9 @@ main() {
     init)           cmd_init "$@" ;;
     whoami)         cmd_whoami ;;
     say)            cmd_say "$@" ;;
+    ask)            cmd_ask "$@" ;;
+    ack)            cmd_ack "$@" ;;
+    questions)      cmd_questions ;;
     inbox)          cmd_inbox ;;
     claim)          cmd_claim "$@" ;;
     release)        cmd_release "$@" ;;
