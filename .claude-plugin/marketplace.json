@@ -1,0 +1,13 @@
+{
+  "name": "banjoba-coord",
+  "owner": {
+    "name": "banjoba"
+  },
+  "plugins": [
+    {
+      "name": "claude-coord",
+      "source": "./",
+      "description": "Coordinate two Claude Code sessions working in one git repo — messaging, presence, file locks, shared task board."
+    }
+  ]
+}
